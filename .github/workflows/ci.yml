@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: kernel ${{ matrix.kernel }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel:
+          - "6.6.167"
+          - "6.12.124"
+          - "6.18.71"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build and QEMU tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libelf-dev libssl-dev flex bison \
+            qemu-system-x86 busybox-static cpio \
+            gnupg ca-certificates curl
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [[ -w /dev/kvm ]]; then
+            echo "KVM is writable"
+          else
+            echo "KVM is not writable; QEMU will use TCG"
+          fi
+
+      - name: Build, boot, load, and unload
+        run: |
+          chmod +x scripts/fetch-kernel.sh scripts/qemu-test.sh
+          scripts/qemu-test.sh "${{ matrix.kernel }}"
+
+      - name: Upload tested module
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hello-${{ matrix.kernel }}
+          path: out/hello-${{ matrix.kernel }}.ko
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested modules
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          test -f hello-6.6.167.ko
+          test -f hello-6.12.124.ko
+          test -f hello-6.18.71.ko
+          sha256sum hello-6.6.167.ko hello-6.12.124.ko hello-6.18.71.ko > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            hello-6.6.167.ko hello-6.12.124.ko hello-6.18.71.ko SHA256SUMS
